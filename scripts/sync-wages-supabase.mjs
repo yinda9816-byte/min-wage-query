@@ -9,6 +9,7 @@ const MIN_ROWS = 25;
 const SUPABASE_URL = (process.env.SUPABASE_URL || "").replace(/\/+$/, "");
 const SUPABASE_KEY = process.env.SUPABASE_ANON_KEY || "";
 const DRY_RUN = process.argv.includes("--dry-run");
+const FILL_LINKS = process.argv.includes("--fill-links");
 
 const fail = (msg) => {
   console.error(`✗ ${msg}`);
@@ -151,6 +152,65 @@ async function fetchAndParse() {
   fail(`所有通道都没拿到完整表格，已中止（未改数据）：\n  ${problems.join("\n  ")}`);
 }
 
+const decodeXml = (s) =>
+  s
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+    .trim();
+
+// 用必应网页搜索政策原文：只认 gov.cn 且正文含"最低工资"和最新金额的页面
+async function searchPolicy(province, tier1) {
+  const queries = [
+    `${province}人民政府关于调整最低工资标准的通知 ${tier1}元`,
+    `${province} 最低工资标准 ${tier1}元 通知`,
+    `${province} 最低工资标准 调整 通知`,
+  ];
+
+  const links = [];
+  for (const query of queries) {
+    const url = `https://www.bing.com/search?q=${encodeURIComponent(query)}&count=20`;
+    try {
+      const res = await fetch(url, { headers: BROWSER_UA, signal: AbortSignal.timeout(30000) });
+      if (!res.ok) continue;
+      const html = await res.text();
+      for (const m of html.matchAll(/<h2[^>]*>\s*<a[^>]+href="(https?:\/\/[^"]+)"/g)) {
+        const link = m[1].replace(/&amp;/g, "&");
+        if (!links.includes(link)) links.push(link);
+      }
+    } catch {
+      /* 换下一个查询 */
+    }
+    if (links.filter((l) => /\.gov\.cn/.test(l)).length >= 3) break;
+  }
+
+  const candidates = links.filter((link) => {
+    try {
+      return /(^|\.)gov\.cn$/.test(new URL(link).hostname);
+    } catch {
+      return false;
+    }
+  });
+
+  for (const link of candidates.slice(0, 4)) {
+    try {
+      const page = await getText({ name: "政策原文", url: link, headers: BROWSER_UA }).catch(() =>
+        fetch(`https://r.jina.ai/${link}`, { signal: AbortSignal.timeout(45000) }).then((r) => r.text()),
+      );
+      if (!page.includes("最低工资")) continue;
+      if (tier1 && !page.replace(/[,\s]/g, "").includes(String(tier1))) continue;
+      const no = page.match(/([\u4e00-\u9fa5]{1,8}〔\d{4}〕\d+号)/)?.[1] || null;
+      return { url: link, policyNo: no };
+    } catch {
+      /* 换下一个候选 */
+    }
+  }
+  return null;
+}
+
 async function apiGet(path) {
   const res = await fetch(`${SUPABASE_URL}/rest/v1/${path}`, { headers: HEADERS });
   if (!res.ok) throw new Error(`查询失败 HTTP ${res.status}：${await res.text()}`);
@@ -175,8 +235,50 @@ const same = (a, b) =>
   (a.tier3 ?? null) === (b.tier3 ?? null) &&
   (a.tier4 ?? null) === (b.tier4 ?? null);
 
+// 批量补齐缺失的政策原文链接（一次性任务，可在 Actions 里手动触发）
+async function fillMissingLinks() {
+  const rows = await apiGet(
+    "min_wages?select=province,tier1,effective_date,policy_url&order=effective_date.desc",
+  );
+  const missing = rows.filter((r) => !r.policy_url);
+  console.log(`待补齐政策链接：${missing.length} / ${rows.length} 个地区`);
+
+  const found = [];
+  const failed = [];
+
+  for (const row of missing) {
+    try {
+      const hit = await searchPolicy(row.province, row.tier1);
+      if (hit) {
+        found.push({ province: row.province, url: hit.url, no: hit.policyNo });
+        console.log(`✓ ${row.province}：${hit.url}${hit.policyNo ? `（${hit.policyNo}）` : ""}`);
+        if (!DRY_RUN) {
+          await apiUpsert("min_wages", [
+            { province: row.province, policy_url: hit.url, policy_no: hit.policyNo, updated_at: new Date().toISOString() },
+          ]);
+        }
+      } else {
+        failed.push(row.province);
+        console.warn(`✗ ${row.province}：未找到可验证的 gov.cn 原文`);
+      }
+    } catch (err) {
+      failed.push(row.province);
+      console.warn(`✗ ${row.province}：${err.message}`);
+    }
+    await sleep(2500); // 避免触发搜索频控
+  }
+
+  console.log(`\n补齐结果：成功 ${found.length}，失败 ${failed.length}`);
+  if (failed.length) console.log(`仍需人工处理：${failed.join("、")}`);
+}
+
 async function main() {
   if (!SUPABASE_URL || !SUPABASE_KEY) fail("缺少 SUPABASE_URL 或 SUPABASE_ANON_KEY");
+  if (FILL_LINKS) {
+    await fillMissingLinks();
+    return;
+  }
+
   console.log(`数据源：${SOURCE_URL}`);
   const { rows: parsed, publishDate, route } = await fetchAndParse();
   console.log(`解析成功：${parsed.length} 条，数据源版本 ${publishDate || "未知"}（通道 ${route}）`);
@@ -188,12 +290,40 @@ async function main() {
   const upserts = [];
   for (const item of parsed) {
     const prev = prevMap.get(item.province);
+    // 执行时间或任一档金额变化，都视为一次新的政策调整
+    const changedByValue =
+      !prev ||
+      String(prev.effective_date).slice(0, 10) !== item.effective_date ||
+      prev.tier1 !== item.tier1 ||
+      (prev.tier2 ?? null) !== (item.tier2 ?? null) ||
+      (prev.tier3 ?? null) !== (item.tier3 ?? null) ||
+      (prev.tier4 ?? null) !== (item.tier4 ?? null);
+
+    // 标准变了 → 旧政策原文作废，重新找这一轮的权威文件
+    let policy = null;
+    if (changedByValue) {
+      try {
+        policy = await searchPolicy(item.province, item.tier1);
+        console.log(
+          policy
+            ? `  ↳ ${item.province} 政策原文：${policy.url}${policy.policyNo ? `（${policy.policyNo}）` : ""}`
+            : `  ↳ ${item.province} 未自动找到政策原文，需人工补充`,
+        );
+      } catch (e) {
+        console.warn(`  ↳ ${item.province} 政策链接检索失败：${e.message}`);
+      }
+    }
+
     const next = {
       ...item,
       region: prev?.region || REGION[item.province] || "其他",
       gov_url: prev?.gov_url ?? null,
       updated_at: new Date().toISOString(),
     };
+    if (changedByValue) {
+      next.policy_url = policy?.url || null;
+      next.policy_no = policy?.policyNo || null;
+    }
     if (!same(prev, next)) {
       changed.push(`${item.province}：${prev ? fmt(prev) : "新增"} → ${fmt(next)}`);
       upserts.push(next);
