@@ -30,28 +30,56 @@ const headers = {
 };
 
 async function fetchSource() {
-  let lastError = null;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
-    try {
-      const res = await fetch(SOURCE_URL, {
-        headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-          Accept: "text/html,application/xhtml+xml",
-        },
-        signal: AbortSignal.timeout(30000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const text = await res.text();
-      if (!text.includes("执行时间")) throw new Error("返回内容中未找到工资表");
-      return text;
-    } catch (err) {
-      lastError = err;
-      console.warn(`抓取失败（第 ${attempt} 次）：${err.message}`);
-      if (attempt < 3) await new Promise((r) => setTimeout(r, 5000 * attempt));
+const BROWSER_HEADERS = {
+  "User-Agent":
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+  "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+  Referer: "https://m12333.cn/",
+};
+
+// 数据源可能对机房 IP 返回 412（反爬），按顺序降级到文本代理
+const FETCH_ROUTES = [
+  { name: "直连", url: () => SOURCE_URL, headers: BROWSER_HEADERS },
+  { name: "Jina Reader", url: () => `https://r.jina.ai/${SOURCE_URL}` },
+  {
+    name: "allorigins",
+    url: () => `https://api.allorigins.win/raw?url=${encodeURIComponent(SOURCE_URL)}`,
+  },
+  {
+    name: "codetabs",
+    url: () => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(SOURCE_URL)}`,
+  },
+];
+
+async function tryFetch(route) {
+  const res = await fetch(route.url(), {
+    headers: route.headers || { Accept: "text/plain,*/*" },
+    signal: AbortSignal.timeout(45000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const text = await res.text();
+  if (!text.includes("执行时间")) throw new Error(`返回内容异常（${text.length} 字节，未找到工资表）`);
+  return text;
+}
+
+async function fetchSource() {
+  const errors = [];
+  for (const route of FETCH_ROUTES) {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const text = await tryFetch(route);
+        console.log(`✓ 抓取成功：${route.name}（${text.length} 字节）`);
+        return text;
+      } catch (err) {
+        errors.push(`${route.name} 第 ${attempt} 次：${err.message}`);
+        console.warn(`抓取失败 - ${route.name} 第 ${attempt} 次：${err.message}`);
+        if (attempt < 2) await new Promise((r) => setTimeout(r, 4000));
+      }
     }
   }
-  fail(`数据源抓取失败：${lastError?.message || "unknown"}`);
+  fail(`所有抓取通道均失败，请检查数据源是否改版或加强反爬：\n  ${errors.join("\n  ")}`);
+}
 }
 
 export function parseSource(text) {
