@@ -2,7 +2,6 @@ name: 同步全国最低工资数据
 
 on:
   schedule:
-    # 每天北京时间 09:00（UTC 01:00）
     - cron: "0 1 * * *"
   workflow_dispatch:
     inputs:
@@ -28,6 +27,34 @@ jobs:
         with:
           node-version: "20"
 
+      - name: 环境自检
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          echo "node: $(node -v)"
+          echo "工作目录: $(pwd)"
+          echo "--- 仓库根目录 ---"
+          ls -la
+          echo "--- 查找同步脚本 ---"
+          if [ -f scripts/sync-wages-supabase.mjs ]; then
+            echo "OK: scripts/sync-wages-supabase.mjs 存在（$(wc -c < scripts/sync-wages-supabase.mjs) 字节）"
+          else
+            echo "ERROR: 找不到 scripts/sync-wages-supabase.mjs，请确认文件已提交到仓库根目录下的 scripts/ 里"
+            find . -name "sync-wages-supabase*" -not -path "./.git/*" || true
+          fi
+          echo "--- 密钥检查 ---"
+          if [ -z "$SUPABASE_URL" ]; then
+            echo "ERROR: 未读到 secret SUPABASE_URL"
+          else
+            echo "OK: SUPABASE_URL 已读取，长度 ${#SUPABASE_URL}"
+          fi
+          if [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "ERROR: 未读到 secret SUPABASE_ANON_KEY（注意名字要完全一致）"
+          else
+            echo "OK: SUPABASE_ANON_KEY 已读取，长度 ${#SUPABASE_ANON_KEY}"
+          fi
+
       - name: 抓取数据源并同步到云端数据库
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -39,4 +66,3 @@ jobs:
           else
             node scripts/sync-wages-supabase.mjs
           fi
-
