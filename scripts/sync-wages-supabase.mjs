@@ -86,6 +86,31 @@ export function parseSource(text) {
     if (cells.length >= 7) push(cells.slice(1, -1));
   }
 
+  // 纯文本表（Jina 等把表格压成空格分隔的一行行文字）
+  const flat = text
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, " ") // 去掉 [详情](url)
+    .replace(/<[^>]+>/g, " ")
+    .replace(/[\s\u00a0]+/g, " ");
+
+  const tokenRe = /([\u4e00-\u9fa5]{2,7})\s+(\d{4}-\d{2}-\d{2})((?:\s+[\d,]+){1,4})/g;
+  for (const m of flat.matchAll(tokenRe)) {
+    const province = name(m[1]);
+    if (!/^[\u4e00-\u9fa5]{2,8}$/.test(province) || ["省市区", "省份"].includes(province)) continue;
+    if (rows.has(province)) continue;
+    let nums = m[3].trim().split(/\s+/).map((v) => Number(v.replace(/,/g, "")));
+    // 二档不可能高于一档：形如“广东 2680 2700 ...”时，第二个数字是并列的一档（深圳），需剔除
+    if (nums.length >= 3 && nums[1] >= nums[0]) nums = [nums[0], ...nums.slice(2)];
+    if (!nums[0]) continue;
+    rows.set(province, {
+      province,
+      effective_date: m[2],
+      tier1: nums[0],
+      tier2: nums[1] ?? null,
+      tier3: nums[2] ?? null,
+      tier4: nums[3] ?? null,
+    });
+  }
+
   const pm = text.match(/发布[：:]\s*(\d{4}-\d{2}-\d{2})/);
   return { rows: [...rows.values()], publishDate: pm ? pm[1] : null };
 }
