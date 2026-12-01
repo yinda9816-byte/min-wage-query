@@ -81,6 +81,9 @@ async function fetchSource() {
 }
 
 export function parseSource(text) {
+  if (typeof text !== "string" || !text.trim()) {
+    throw new Error(`解析失败：抓取内容为空（收到 ${typeof text}），请检查 fetchSource 是否正常返回`);
+  }
   const plain = text
     .replace(/<script[\s\S]*?<\/script>/gi, "\n")
     .replace(/<style[\s\S]*?<\/style>/gi, "\n")
@@ -181,6 +184,9 @@ async function main() {
   }
   console.log(`数据源：${SOURCE_URL}`);
   const html = await fetchSource();
+  if (!html) {
+    fail("抓取函数没有返回内容：请确认脚本里只保留一份 fetchSource 定义（建议整份文件替换）");
+  }
   const { rows: parsed, publishDate } = parseSource(html);
 
   if (parsed.length < 25) {
